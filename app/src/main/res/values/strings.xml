@@ -415,4 +415,9 @@
     <string name="ui_no_backup">暂无成功备份记录</string>
     <string name="ui_backup_summary_fmt">成长值 %1$d · 会话 %2$d 条</string>
     <string name="ui_timer_minutes">分钟</string>
+    <!-- 悬浮球调节（自定义构建新增） -->
+    <string name="bubble_alpha_label">悬浮球不透明度</string>
+    <string name="bubble_alpha_sub">调低后悬浮球更透明，减少对屏幕内容的遮挡</string>
+    <string name="bubble_edge_hide">贴边自动隐藏</string>
+    <string name="bubble_edge_hide_sub">松手停在屏幕左右边缘后收成一条细边；点细边弹出，再点一次开始听剧，3.5 秒无操作自动收回</string>
 </resources>

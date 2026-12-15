@@ -1,4 +1,10 @@
-# 息屏听剧
+# 息屏听剧（个人改版）
+
+> **非官方改版说明**：本仓库是 [ch1209498273/XiTing](https://github.com/ch1209498273/XiTing)（v6.2.1，原作者 ch1209498273）的个人非商业修改版，遵循原项目 [LICENSE](LICENSE)，保留原作者署名与全部溯源标识。本改版仅新增两项悬浮球外观功能，其余与原版一致：
+> 1. **悬浮球贴边自动隐藏**：拖到左右边缘松手后自动收成一条 14dp 细条；点细条临时弹出完整球（3.5 秒后自动收回），也可从细条直接拖出。
+> 2. **悬浮球不透明度调节**：设置页滑条 20%–100% 即时生效并持久化（拖动时临时 100%，弹出态保底 85%）。
+>
+> 原项目地址：https://github.com/ch1209498273/XiTing ｜ 原版下载与更新：https://github.com/ch1209498273/XiTing/releases
 
 [![CI](https://github.com/ch1209498273/XiTing/actions/workflows/ci.yml/badge.svg)](https://github.com/ch1209498273/XiTing/actions/workflows/ci.yml)
 

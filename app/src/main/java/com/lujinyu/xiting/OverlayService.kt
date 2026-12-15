@@ -15,6 +15,7 @@ import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.ShapeDrawable
 import android.graphics.drawable.shapes.OvalShape
 import android.media.AudioManager
@@ -29,6 +30,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.util.Log
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -163,6 +165,24 @@ class OverlayService : Service() {
     private var bubble: View? = null
     private var black: BlackOverlay? = null
 
+    // ---------- 悬浮球外观调节（自定义构建新增）：透明度 / 贴边隐藏 ----------
+    /**
+     * 窗口根容器（拖动/点击手势挂在它上面）。窗口里装的内容按状态切换：
+     * 正常 = 球本体（文字球或精灵）；贴边收起 = 一条细把手。
+     */
+    private var bubbleContent: View? = null
+    /** 悬浮球当前贴边隐藏侧：0=未收起，-1=收在左缘，1=收在右缘（仅运行期状态，不持久化） */
+    private var bubbleDockedSide = 0
+    /** 从贴边状态临时弹出：保持完整球一段时间，等待再次点击或自动收回 */
+    private var bubblePeekExpanded = false
+    /** 正在拖动：拖动时临时全不透明，松手恢复设置的透明度 */
+    private var bubbleDragging = false
+    /** 窗口当前是否处于「贴边收起」形态（宽度已缩成细条） */
+    private var bubbleAttachedDocked = false
+    /** 收起前的完整球 y 坐标，弹出时恢复 */
+    private var bubbleRestoreY = 0
+    private var bubbleDockRunnable: Runnable? = null
+
     /** 悬浮球 400ms 长按判定（提为字段，便于来电/重建时主动撤销） */
     private var longPressCheck: Runnable? = null
 
@@ -204,7 +224,13 @@ class OverlayService : Service() {
      * 文字样式的悬浮球不是 BubblePetView，无需处理。
      */
     private fun setBubbleAnimating(on: Boolean) {
-        (bubble as? BubblePetView)?.setAnimating(on)
+        (bubbleContent as? BubblePetView)?.setAnimating(on)
+        if (on) {
+            // 黑幕撤掉后，若球停在左右边缘且开启了贴边隐藏，稍后自动收起
+            if (bubble != null) scheduleDock(1200)
+        } else {
+            cancelDockSchedule()
+        }
     }
 
     // ---------- 省电实测：亮屏段被动采样（零打扰） ----------
@@ -505,10 +531,12 @@ class OverlayService : Service() {
         }
         try { audioManager.unregisterAudioDeviceCallback(headsetCb) } catch (_: Exception) {}
         main.removeCallbacksAndMessages(null)
+        resetBubbleTuningState()
         hideAllBlack()
         suggestSince = 0L
         bubble?.let { b -> try { wm.removeView(b) } catch (_: Exception) {} }
         bubble = null
+        bubbleContent = null
         // 必须释放：PARTIAL_WAKE_LOCK 跨 onDestroy 存活会让 CPU 永不休眠。
         // 本进程还挂着 NotificationListener + 3 个小组件，ColorOS 下进程不会立刻死，
         // 漏释放等于「退出助手后仍在耗电」——对一款卖省电的 App 是最严重的反噬。
@@ -531,6 +559,191 @@ class OverlayService : Service() {
     }
 
     // ---------- 悬浮球 ----------
+
+    // ----- 悬浮球外观调节（自定义构建新增）：透明度 + 贴边隐藏 -----
+    //
+    // 贴边隐藏的实现要点：不能把窗口挪到屏幕外（部分 ROM 会把越界窗口「平移夹回」屏内，
+    // 结果球反而完整露出来），所以收起时把窗口本身缩成一条 14dp 宽的竖向细条贴在屏幕边缘，
+    // 窗口始终完整位于屏幕内；点细条再把窗口还原成 48dp 的完整球。
+
+    private fun bubbleSizePx(): Int = (48 * resources.displayMetrics.density).toInt()
+
+    /** 贴边收起后的细条宽度（14dp，整个窗口都在屏幕内，保证任何 ROM 上都能点到） */
+    private fun bubblePeekPx(): Int = (14 * resources.displayMetrics.density).toInt()
+
+    /** 贴边收起后的细条高度（36dp） */
+    private fun bubbleHandleHeightPx(): Int = (36 * resources.displayMetrics.density).toInt()
+
+    /** 判定「停在边缘」的容差：距屏幕左右边缘 24dp 以内都算贴边 */
+    private fun bubbleEdgeThresholdPx(): Int = (24 * resources.displayMetrics.density).toInt()
+
+    private fun bubbleMarginPx(): Int = (8 * resources.displayMetrics.density).toInt()
+
+    private fun bubbleEdgeHideEnabled(): Boolean = prefs.getBoolean(Prefs.BUBBLE_EDGE_HIDE, true)
+
+    private fun bubbleAlphaSetting(): Float =
+        prefs.getInt(Prefs.BUBBLE_ALPHA, 100).coerceIn(20, 100) / 100f
+
+    /** 当前应显示的透明度：拖动中临时全不透明；从贴边弹出时保底 85%，避免看不清球在哪 */
+    private fun applyBubbleAlpha() {
+        val b = bubble ?: return
+        val base = bubbleAlphaSetting()
+        b.alpha = when {
+            bubbleDragging -> 1f
+            bubblePeekExpanded -> maxOf(base, 0.85f)
+            else -> base
+        }
+    }
+
+    private fun cancelDockSchedule() {
+        bubbleDockRunnable?.let { main.removeCallbacks(it) }
+        bubbleDockRunnable = null
+    }
+
+    /** 球当前是否停在左右边缘（返回 -1 左 / 1 右 / 0 不在边缘） */
+    private fun bubbleEdgeSide(x: Int): Int {
+        val w = resources.displayMetrics.widthPixels
+        val size = bubbleSizePx()
+        val th = bubbleEdgeThresholdPx()
+        return when {
+            x <= th -> -1
+            x >= w - size - th -> 1
+            else -> 0
+        }
+    }
+
+    /** 完整球贴边时的 x */
+    private fun bubbleExpandedX(side: Int): Int {
+        val w = resources.displayMetrics.widthPixels
+        return if (side < 0) bubbleMarginPx() else w - bubbleSizePx() - bubbleMarginPx()
+    }
+
+    /** 收起时露在边缘的细把手：半透明深色圆角竖条 + 一个方向箭头 */
+    private fun buildBubbleHandle(side: Int): View {
+        val d = resources.displayMetrics.density
+        return TextView(this).apply {
+            text = if (side < 0) "›" else "‹"
+            textSize = 14f
+            setTextColor(0xCCFFFFFF.toInt())
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = bubblePeekPx() / 2f
+                setColor(0xB3000000.toInt())
+                setStroke((1 * d).toInt().coerceAtLeast(1), 0x40FFFFFF)
+            }
+        }
+    }
+
+    /**
+     * 把窗口切换为「贴边收起」形态：窗口缩成 14dp × 36dp 的细条贴在左/右边缘，
+     * 内容换成把手；球本体 View 保留在 bubbleContent 里，弹出时再装回去。
+     */
+    private fun applyDockedAppearance(side: Int) {
+        val lp = bubbleLp ?: return
+        val root = bubble as? FrameLayout ?: return
+        if (bubbleAttachedDocked) return
+        val w = resources.displayMetrics.widthPixels
+        val h = resources.displayMetrics.heightPixels
+        val size = bubbleSizePx()
+        val handleH = bubbleHandleHeightPx()
+        bubbleRestoreY = lp.y
+        root.removeAllViews()
+        val handle = buildBubbleHandle(side)
+        root.addView(handle, FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        lp.width = bubblePeekPx()
+        lp.height = handleH
+        lp.x = if (side < 0) 0 else w - lp.width
+        // 以球的竖直中心为基准收成细条
+        lp.y = (bubbleRestoreY + (size - handleH) / 2).coerceIn(0, maxOf(0, h - handleH))
+        bubbleDockedSide = side
+        bubbleAttachedDocked = true
+        bubblePeekExpanded = false
+        applyBubbleAlpha()
+        try {
+            wm.updateViewLayout(root, lp)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 把窗口从「贴边收起」形态还原成完整球（keepExpanded=true 表示等待用户再点一次） */
+    private fun expandDockedBubble(keepExpanded: Boolean) {
+        val side = bubbleDockedSide
+        if (side == 0) return
+        val lp = bubbleLp ?: return
+        val root = bubble as? FrameLayout ?: return
+        val h = resources.displayMetrics.heightPixels
+        val size = bubbleSizePx()
+        root.removeAllViews()
+        val content = bubbleContent
+        if (content != null) {
+            (content.parent as? android.view.ViewGroup)?.removeView(content)
+            root.addView(content, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
+        }
+        lp.width = size
+        lp.height = size
+        lp.x = bubbleExpandedX(side)
+        lp.y = bubbleRestoreY.coerceIn(0, maxOf(0, h - size))
+        bubbleAttachedDocked = false
+        bubbleDockedSide = 0
+        bubblePeekExpanded = keepExpanded
+        applyBubbleAlpha()
+        try {
+            wm.updateViewLayout(root, lp)
+        } catch (_: Exception) {
+        }
+    }
+
+    /** 延迟尝试贴边收起（拖动松手 / 黑幕关闭 / 设置变更后调用） */
+    private fun scheduleDock(delayMs: Long = 900) {
+        cancelDockSchedule()
+        if (!bubbleEdgeHideEnabled()) return
+        val r = Runnable {
+            bubbleDockRunnable = null
+            dockBubbleIfAtEdge()
+        }
+        bubbleDockRunnable = r
+        main.postDelayed(r, delayMs)
+    }
+
+    private fun dockBubbleIfAtEdge() {
+        val lp = bubbleLp ?: return
+        if (bubble == null || !bubbleEdgeHideEnabled() || bubbleAttachedDocked) return
+        // 黑幕显示中球被盖住，不必收起；等黑幕撤掉时 setBubbleAnimating(true) 会重新排期
+        if (black?.isShowing == true) return
+        bubblePeekExpanded = false
+        val side = bubbleEdgeSide(lp.x)
+        if (side == 0) {
+            applyBubbleAlpha()
+            return
+        }
+        applyDockedAppearance(side)
+    }
+
+    /** 点在贴边细条上：弹出为完整球，3.5 秒无操作再自动收回 */
+    private fun expandBubbleFromDock() {
+        if (bubbleDockedSide == 0) return
+        cancelDockSchedule()
+        expandDockedBubble(true)
+        scheduleDock(3500)
+    }
+
+    /** 设置变更（透明度 / 贴边隐藏）后立即生效；供 MainActivity 调用 */
+    fun applyBubbleTuning() {
+        if (bubble == null) return
+        if (!bubbleEdgeHideEnabled()) {
+            cancelDockSchedule()
+            bubblePeekExpanded = false
+            if (bubbleDockedSide != 0) {
+                expandDockedBubble(false)
+            }
+        } else {
+            scheduleDock(600)
+        }
+        applyBubbleAlpha()
+    }
 
     private fun showBubble() {
         if (bubble != null) return
@@ -566,6 +779,12 @@ class OverlayService : Service() {
             }
         }
 
+        // 外层容器 = 窗口根 View：正常形态装球本体；贴边收起时整个窗口缩成细条、内容换成把手
+        // （见 applyDockedAppearance / expandDockedBubble）。
+        val root = FrameLayout(this)
+        root.addView(tv, FrameLayout.LayoutParams(size, size))
+        bubbleContent = tv
+
         val lp = WindowManager.LayoutParams(
             // ⚠️ 窗口必须是**固定正方（size×size）**，不能用 WRAP_CONTENT：
             // 背景是 OvalShape（椭圆填满视图边界），WRAP_CONTENT 下窗口尺寸会随译文长度变化，
@@ -594,70 +813,106 @@ class OverlayService : Service() {
         var moved = false
         var downAt = 0L
         var longPressFired = false
+        var wasDocked = false
 
         cancelLongPress()
+        cancelDockSchedule()
 
-        tv.setOnTouchListener { v, e ->
+        root.setOnTouchListener { v, e ->
+            val cur = bubbleLp ?: lp
             when (e.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     downRawX = e.rawX
                     downRawY = e.rawY
-                    startX = lp.x
-                    startY = lp.y
+                    startX = cur.x
+                    startY = cur.y
                     moved = false
                     longPressFired = false
                     downAt = SystemClock.elapsedRealtime()
-                    // ⚠️ 必须在每次 DOWN **重建** longPressCheck，不能只在建 View 时建一次。
-                    // 原实现在这外面建好 Runnable，而 cancelLongPress() 会把它置为 null；
-                    // 于是第一次短按（正常点球切黑幕）后 longPressCheck 就永远是 null，
-                    // 后续 `?.let` 全部落空 —— 长按退出从那时起永久失效，
-                    // 要等悬浮球重建才恢复（用户反馈「用一段时间后长按退出失灵」）。
-                    longPressCheck = Runnable {
-                        longPressCheck = null
-                        if (!moved) {
-                            longPressFired = true
-                            vibrateShort()
-                            showExitConfirm()
+                    wasDocked = bubbleAttachedDocked
+                    cancelDockSchedule()
+                    // 贴边收起状态只响应点击/拖出，不触发长按退出
+                    if (!wasDocked) {
+                        // ⚠️ 必须在每次 DOWN **重建** longPressCheck，不能只在建 View 时建一次。
+                        // 原实现在这外面建好 Runnable，而 cancelLongPress() 会把它置为 null；
+                        // 于是第一次短按（正常点球切黑幕）后 longPressCheck 就永远是 null，
+                        // 后续 `?.let` 全部落空 —— 长按退出从那时起永久失效，
+                        // 要等悬浮球重建才恢复（用户反馈「用一段时间后长按退出失灵」）。
+                        longPressCheck = Runnable {
+                            longPressCheck = null
+                            if (!moved) {
+                                longPressFired = true
+                                vibrateShort()
+                                showExitConfirm()
+                            }
                         }
+                        main.postDelayed(longPressCheck!!, 400)
                     }
-                    main.postDelayed(longPressCheck!!, 400)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = (e.rawX - downRawX).toInt()
-                    val dy = (e.rawY - downRawY).toInt()
+                    var dx = (e.rawX - downRawX).toInt()
+                    var dy = (e.rawY - downRawY).toInt()
                     if (!moved && (Math.abs(dx) > slop || Math.abs(dy) > slop)) {
                         moved = true
                         cancelLongPress()
+                        bubbleDragging = true
+                        if (bubbleAttachedDocked) {
+                            // 从贴边收起状态拖出：先还原成完整球，并以当前手指位置为新起点
+                            cancelDockSchedule()
+                            expandDockedBubble(true)
+                            startX = cur.x
+                            startY = cur.y
+                            downRawX = e.rawX
+                            downRawY = e.rawY
+                            dx = 0
+                            dy = 0
+                        }
+                        applyBubbleAlpha()
                     }
                     if (moved) {
-                        lp.x = startX + dx
-                        lp.y = startY + dy
-                        wm.updateViewLayout(v, lp)
+                        cur.x = startX + dx
+                        cur.y = startY + dy
+                        wm.updateViewLayout(v, cur)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     cancelLongPress()
+                    bubbleDragging = false
                     // 短按（<250ms）即使有轻微位移也按点击处理：手持抖动超过
                     // 触摸容差很常见，不能让点击被当成拖动吞掉
                     val quickTap = SystemClock.elapsedRealtime() - downAt < 250
                     Log.i(TAG, "bubble ACTION_UP, moved=$moved, quickTap=$quickTap, longPress=$longPressFired")
                     when {
                         longPressFired -> Unit                 // 退出确认条已弹出，UP 不再触发
+                        !moved && wasDocked -> {
+                            // 点在贴边露出的细边上：弹出完整悬浮球（不直接触发黑幕，防误触）
+                            expandBubbleFromDock()
+                        }
                         moved && !quickTap -> {
                             // 贴边吸附：吸到最近的左右边缘，避免悬浮球悬在半空挡内容
-                            val margin = (8 * density).toInt()
                             val w = resources.displayMetrics.widthPixels
-                            lp.x = if (lp.x + lp.width / 2 < w / 2) margin else w - tv.width - margin
-                            wm.updateViewLayout(tv, lp)
-                            prefs.edit().putInt(Prefs.BUBBLE_X, lp.x).putInt(Prefs.BUBBLE_Y, lp.y).apply()
+                            val h = resources.displayMetrics.heightPixels
+                            val size = bubbleSizePx()
+                            cur.x = if (cur.x + size / 2 < w / 2) bubbleMarginPx() else w - size - bubbleMarginPx()
+                            cur.y = cur.y.coerceIn(0, maxOf(0, h - size))
+                            bubblePeekExpanded = false
+                            bubbleDockedSide = 0
+                            applyBubbleAlpha()
+                            wm.updateViewLayout(v, cur)
+                            prefs.edit().putInt(Prefs.BUBBLE_X, cur.x).putInt(Prefs.BUBBLE_Y, cur.y).apply()
+                            // 松手后若停在左右边缘，自动贴边隐藏成一条细边
+                            scheduleDock(900)
                         }
                         else -> {
+                            bubblePeekExpanded = false
+                            applyBubbleAlpha()
                             // 走标准点击入口，让无障碍服务能识别悬浮球是可点的
                             // （lint ClickableViewAccessibility）
                             v.performClick()
                             toggleOverlay()
+                            scheduleDock(900)
                         }
                     }
                     true
@@ -667,8 +922,11 @@ class OverlayService : Service() {
         }
 
         try {
-            wm.addView(tv, lp)
-            bubble = tv
+            wm.addView(root, lp)
+            bubble = root
+            applyBubbleAlpha()
+            // 启动/重建后若球本来就在边缘，稍等片刻自动贴边收起
+            scheduleDock(1500)
             prefs.edit().putBoolean(Prefs.BUBBLE_PERM_ERROR, false).apply()
             Log.e(TAG, "bubble added at ${lp.x},${lp.y}")
         } catch (e: Exception) {
@@ -689,20 +947,35 @@ class OverlayService : Service() {
      * 先分清是**哪一块 UI 陈旧**再动手 —— 我当时把锅扣在了错的组件上。
      */
 
+    /** 重置悬浮球外观调节的运行期状态（隐藏 / 重建 / 退出时调用） */
+    private fun resetBubbleTuningState() {
+        cancelDockSchedule()
+        bubbleDockedSide = 0
+        bubblePeekExpanded = false
+        bubbleDragging = false
+        bubbleAttachedDocked = false
+        bubbleRestoreY = 0
+    }
+
     /** 悬浮球显隐（通知按钮/设置开关/长按退出共用）：状态持久化，重启尊重 */
     fun setBubbleVisible(visible: Boolean) {
         prefs.edit().putBoolean(Prefs.BUBBLE_HIDDEN, !visible).apply()
         if (visible) showBubble() else {
+            resetBubbleTuningState()
             bubble?.let { b -> try { wm.removeView(b) } catch (_: Exception) {} }
             bubble = null
+            bubbleContent = null
         }
         refreshNotification()
     }
 
     /** 重建悬浮球（样式切换后立即生效） */
     fun rebuildBubble() {
+        resetBubbleTuningState()
         bubble?.let { b -> try { wm.removeView(b) } catch (_: Exception) {} }
         bubble = null
+        bubbleContent = null
+        bubbleLp = null
         showBubble()
     }
 
@@ -816,8 +1089,10 @@ class OverlayService : Service() {
         prefs.edit().putBoolean(Prefs.ASSISTANT_WANTED, false).apply()
         hideAllBlack()
         hideExitConfirm()
+        resetBubbleTuningState()
         bubble?.let { b -> try { wm.removeView(b) } catch (_: Exception) {} }
         bubble = null
+        bubbleContent = null
         stopForeground(STOP_FOREGROUND_REMOVE)
         stopSelf()
         showUndoNotification()
@@ -1092,6 +1367,12 @@ class OverlayService : Service() {
     }
 
 
+    /** 黑幕内点击「返回播放器」/轻点解锁关闭时走这里：刷新通知，并安排悬浮球稍后贴边收起 */
+    private fun onBlackDismissed() {
+        refreshNotification()
+        if (bubble != null) scheduleDock(1200)
+    }
+
     /** 只刷新定时显示，不重挂黑幕或修改后台定时。 */
     fun refreshBlackTimerDisplay() { black?.refreshTimerDisplay() }
 
@@ -1101,7 +1382,7 @@ class OverlayService : Service() {
         if(demoOverlay!=null) return
         hideAllBlack()
         black = BlackOverlay(this, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-        black?.show { refreshNotification() }
+        black?.show { onBlackDismissed() }
         setBubbleAnimating(false)
     }
 
@@ -1113,7 +1394,7 @@ class OverlayService : Service() {
             hideAllBlack()
         } else {
             black = BlackOverlay(this, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY)
-            black?.show { refreshNotification() }
+            black?.show { onBlackDismissed() }
             if(black?.isShowing==true)SessionRuntime.begin(this)
             setBubbleAnimating(false)
             // 省电实测：重启常驻循环。黑幕打开时它会自动让位给 BlackOverlay 记黑屏段。

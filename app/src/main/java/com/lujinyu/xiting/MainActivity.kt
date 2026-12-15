@@ -1055,6 +1055,33 @@ private fun checkRestore() {
         // 悬浮球样式：默认「息屏」文字，可换为已解锁的精灵形态
         page.findViewById<View>(R.id.row_bubble_style).setOnClickListener { showBubbleStyleDialog() }
 
+        // 悬浮球不透明度（20%-100%，拖动时临时全不透明，松手恢复）
+        val seekBubbleAlpha = page.findViewById<android.widget.SeekBar>(R.id.seek_bubble_alpha)
+        val bubbleAlphaValue = page.findViewById<TextView>(R.id.bubble_alpha_value)
+        val savedBubbleAlpha = prefs.getInt(Prefs.BUBBLE_ALPHA, 100).coerceIn(20, 100)
+        seekBubbleAlpha.progress = savedBubbleAlpha - 20
+        bubbleAlphaValue.text = "$savedBubbleAlpha%"
+        seekBubbleAlpha.setOnSeekBarChangeListener(object : android.widget.SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: android.widget.SeekBar?, progress: Int, fromUser: Boolean) {
+                val alpha = 20 + progress
+                bubbleAlphaValue.text = "$alpha%"
+                if (fromUser) {
+                    prefs.edit().putInt(Prefs.BUBBLE_ALPHA, alpha).apply()
+                    OverlayService.instance?.applyBubbleTuning()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: android.widget.SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: android.widget.SeekBar?) {}
+        })
+
+        // 悬浮球贴边自动隐藏（默认开）
+        val switchBubbleEdge = page.findViewById<android.widget.Switch>(R.id.switch_bubble_edge)
+        switchBubbleEdge.isChecked = prefs.getBoolean(Prefs.BUBBLE_EDGE_HIDE, true)
+        switchBubbleEdge.setOnCheckedChangeListener { _, checked ->
+            prefs.edit().putBoolean(Prefs.BUBBLE_EDGE_HIDE, checked).apply()
+            OverlayService.instance?.applyBubbleTuning()
+        }
+
         // 图标样式：成就解锁的启动图标（activity-alias 切换）
         page.findViewById<View>(R.id.row_icon_style).setOnClickListener { showIconStyleDialog() }
 

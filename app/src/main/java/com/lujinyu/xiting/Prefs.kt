@@ -33,6 +33,10 @@ object Prefs {
     const val BUBBLE_STYLE = "bubble_style"
     const val BUBBLE_X = "bubble_x"
     const val BUBBLE_Y = "bubble_y"
+    /** 悬浮球不透明度（百分比 20-100，默认 100） */
+    const val BUBBLE_ALPHA = "bubble_alpha"
+    /** 悬浮球贴边自动隐藏（默认开）：拖到左右边缘松手后收成一条细边，点击后再弹出 */
+    const val BUBBLE_EDGE_HIDE = "bubble_edge_hide"
 
     // ---- 黑幕行为 ----
     /** 轻点直接解锁，跳过两段式确认 */
